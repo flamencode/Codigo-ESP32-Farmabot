@@ -1,0 +1,201 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Adafruit_MCP23X17.h>
+
+//Declaracion de todos los mcp
+Adafruit_MCP23X17 mcp1;
+Adafruit_MCP23X17 mcp2;
+Adafruit_MCP23X17 mcp3;
+
+//Estructura para motor de mcps
+struct motor{
+  Adafruit_MCP23X17*mcp;
+  uint8_t pin1;
+  uint8_t pin2;
+  uint8_t pin3;
+  uint8_t pin4;    
+};
+
+//Estructura para los pines de motores de cada mcp
+motor motores[9]={
+  {&mcp1, 0,1,2,3},{&mcp1, 4,5,6,7}, {&mcp1, 8,9,10,11}, {&mcp1, 12,13,14,15},
+  {&mcp2, 0,1,2,3},{&mcp2, 4,5,6,7}, {&mcp2, 8,9,10,11}, {&mcp2, 12,13,14,15},
+  {&mcp3, 0,1,2,3}
+};   
+
+// --- CONFIGURACIÓN WIFI Y MQTT ---
+const char* ssid = "FiWi";
+const char* password = "p8v8d66aQHtC";
+const char* mqtt_server = "192.168.3.222"; 
+const char* mqtt_topic = "farmabot/ordenes";
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// --- FUNCIÓN PARA MOVER EL MOTOR ---
+void moverMotor(int indiceMotor, float pasos, bool reversa, int cant) {
+  if (indiceMotor < 0|| indiceMotor > 8) return;
+
+  motor m= motores[indiceMotor];
+  long pasosTotales=abs(pasos);
+
+  //secuencia para pasos completos
+  int secu[4][4] ={
+    {HIGH, LOW, LOW, LOW},
+    {LOW, HIGH, LOW, LOW},
+    {LOW, LOW, HIGH, LOW},
+    {LOW, LOW, LOW, HIGH}
+  };
+
+  Serial.printf("Motor [%d] girando %.2f pasos por %d medicamentos \n", indiceMotor, pasos, cant);
+
+  for(int j=0; j<cant; j++){
+    for(long i=0; i<pasosTotales; i++){
+      int paso = reversa ? (3-(i%4)):(i%4);
+      //para que se manden los pasos completos a los motores
+      m.mcp->digitalWrite(m.pin1, secu[paso][0]);
+      m.mcp->digitalWrite(m.pin2, secu[paso][1]);
+      m.mcp->digitalWrite(m.pin3, secu[paso][2]);
+      m.mcp->digitalWrite(m.pin4, secu[paso][3]);
+      delay(2);
+      if (i % 100 == 0) { 
+        client.loop(); // Mantiene viva la conexión MQTT mientras el motor gira
+      }
+    }
+    //Apagamos los motores para que no se sobrecalienten
+    m.mcp->digitalWrite(m.pin1, LOW); 
+    m.mcp->digitalWrite(m.pin2, LOW);
+    m.mcp->digitalWrite(m.pin3, LOW); 
+    m.mcp->digitalWrite(m.pin4, LOW);
+    delay(200);
+  }
+}
+
+// --- FUNCIÓN CALLBACK (PROCESA EL JSON) ---
+void callback(char* topic, byte* payload, unsigned int length) {
+  // Usamos DynamicJsonDocument para flexibilidad con listas de productos
+  DynamicJsonDocument doc(4096);
+  DeserializationError error = deserializeJson(doc, payload, length);
+
+  if (error) {
+    Serial.print("Error JSON: ");
+    Serial.println(error.f_str());
+    return;
+  }
+
+  const char* orden_id = doc["orden"];
+  Serial.print("\n--- NUEVO MENSAJE RECIBIDO: ");
+  Serial.println(orden_id);
+
+  // --- ENVIAR ACUSE DE RECIBO (SALUDO) ---
+  char confirmacion[100];
+  sprintf(confirmacion, "{\"orden\":\"%s\", \"status\":\"RECIBIDA\"}", orden_id);
+  client.publish("farmabot/confirmacion", confirmacion);
+  Serial.println("Acuse de recibo enviado a la Raspberry.");
+
+  JsonArray items = doc["items"].as<JsonArray>(); 
+  
+  if (items.isNull()) {
+    Serial.println("¡ERROR! No se encontraron items en el JSON.");
+    Serial.print("Contenido recibido: ");
+    serializeJson(doc, Serial); 
+    Serial.println();
+    
+  } else {
+    for (JsonObject item : items) {
+      int producto_id = item["id"]|0;
+      const char* nombre = item["prod"].as<const char*>();
+      int cantidad = item["cant"]|1;
+      float pasos = item["pasos"].as<float>();
+      int gram = item["gram"].as<int>();
+      
+      // NUEVO: Detectar si es DISPENSAR o REVERSA (Recarga)
+      // Si la Raspberry no envía 'accion', por defecto es 'DISPENSAR'
+      const char* accion = item["accion"] | "DISPENSAR";
+      bool esReversa = (String(accion)=="REVERSA"); 
+
+      Serial.println("-------------------------");
+      if (nombre) {
+          Serial.printf("ID Producto: %d\n", producto_id);
+          Serial.print("Producto: "); Serial.println(nombre);
+      }
+      Serial.print("Acción: "); Serial.println(accion);
+      Serial.printf("Gramaje: %d mg | Cantidad: %d\n", gram, cantidad);
+
+      //Usamos switch para cada caso de medicamento
+      switch(producto_id){
+        case 0: moverMotor(0, pasos, esReversa, cantidad); break;
+        case 1: moverMotor(1, pasos, esReversa, cantidad); break;
+        case 2: moverMotor(2, pasos, esReversa, cantidad); break;
+        case 3: moverMotor(3, pasos, esReversa, cantidad); break;
+        case 4: moverMotor(4, pasos, esReversa, cantidad); break;
+        case 5: moverMotor(5, pasos, esReversa, cantidad); break;
+        case 6: moverMotor(6, pasos, esReversa, cantidad); break;
+        case 7: moverMotor(7, pasos, esReversa, cantidad); break;
+        case 8: moverMotor(8, pasos, esReversa, cantidad); break;
+
+        default: Serial.print("ID %d no registrado\n"); break;
+      }
+      delay(500);
+    }
+  }
+  Serial.println("--- OPERACIÓN FINALIZADA ---");
+}
+
+// --- CONFIGURACIÓN INICIAL ---
+void setup() {
+  Serial.begin(115200);
+  setup_wifi();
+  // Aumentar buffer para no cortar mensajes JSON largos
+  client.setBufferSize(4096); 
+  client.setServer(mqtt_server, 1883);
+  client.setCallback(callback);
+  client.setKeepAlive(60); // Aumenta a 60 segundos el tiempo de espera
+  client.setBufferSize(4096);
+  //Inicializamos los mcps//////descomentarrrrrrr
+  if (!mcp1.begin_I2C(0x20)) { Serial.println("Error"); while (1); }
+  if (!mcp2.begin_I2C(0x21)) { Serial.println("Error"); while (1); }
+  if (!mcp3.begin_I2C(0x22)) { Serial.println("Error"); while (1); }
+  //Ponemos todos los motores como salidas
+  for (int i = 0; i < 9; i++) 
+  {
+      motores[i].mcp->pinMode(motores[i].pin1, OUTPUT);
+      motores[i].mcp->pinMode(motores[i].pin2, OUTPUT);
+      motores[i].mcp->pinMode(motores[i].pin3, OUTPUT);
+      motores[i].mcp->pinMode(motores[i].pin4, OUTPUT);
+  }
+}
+
+void setup_wifi() {
+  delay(10);
+  Serial.print("Conectando a "); Serial.println(ssid);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\nWiFi conectado. IP: "); Serial.println(WiFi.localIP());
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Intentando conexión MQTT...");
+    // ID único para el cliente ESP32
+    if (client.connect("ESP32_FarmaBot")) {
+      Serial.println("conectado");
+      client.subscribe(mqtt_topic);
+    } else {
+      Serial.print("falló, rc=");
+      Serial.print(client.state());
+      Serial.println(" reintentando en 5 segundos");
+      delay(5000);
+    }
+  }
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+}
